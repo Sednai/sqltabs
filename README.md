@@ -131,6 +131,13 @@ uploaded results) in `TAP_SCHEMA`.
   back to `TAP_SCHEMA`, and a schema published nowhere says so rather than
   showing an empty list. The document is fetched once per endpoint and user
   and shared with autocompletion, which already used it.
+- **"Did you mean" hints:** when the service rejects a table name
+  (`Unknown table "gaaidr4.gaia_source"`, followed by every column of the
+  query as unresolved), the error starts with a one-line hint checked against
+  the same tableset: a close name for a typo (`gaaidr4` → `gaiadr4`), a
+  letter-case mismatch (the Gaia archive rejects `GAIADR4` although ADQL says
+  names are case-insensitive), the schemas that still hold the table when a
+  schema was retired, or a reminder that some schemas appear only after login.
 - **Long-running queries:** the synchronous endpoint is aborted at the service's
   own short limit (an expensive `COUNT`/`JOIN` returns "Job timeout/aborted.").
   Prefix the block with [`--- async`](#sql-documents-block-directives) to run it

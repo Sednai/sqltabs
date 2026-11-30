@@ -180,24 +180,47 @@ function parseCSV(text){
 
 // A TAP error comes back as a VOTABLE with <INFO ... value="ERROR">message</INFO>.
 function errorFromBody(status, body){
+    // the message is XML text: the service echoes the query back escaped (`<` -> `&lt;`)
     var m = /<INFO name="QUERY_STATUS" value="ERROR">([\s\S]*?)<\/INFO>/.exec(body || '');
-    if (m){ return m[1].trim(); }
+    if (m){ return unescapeXml(m[1]).trim(); }
     // HTML error page (service-side failure, not a query error): prefer the
     // "Message:" line over dumping raw markup at the user
     var msg = /Message:\s*([\s\S]{10,}?)\s*(?:Cannot process request|<\/p>|<br|<div|<p|$)/i.exec(body || '');
     if (msg){
         return 'HTTP ' + status + ': ' + unescapeXml(msg[1].replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim().slice(0, 500);
     }
+    var page = htmlPageText(body);
+    if (page !== null){ return notTapMessage(status, page); }
     if (body && body.trim()){ return body.trim().slice(0, 1000); }
     return 'TAP request failed (HTTP ' + status + ')';
 }
 
-// Decode the handful of XML entities that appear in VOTABLE attribute/description text.
+// Decode the XML/HTML entities that appear in VOTABLE text and simple web pages.
 function unescapeXml(s){
     return String(s == null ? '' : s)
         .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
         .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+        .replace(/&nbsp;/g, ' ')
+        .replace(/&#x([0-9a-f]+);/gi, function(_, h){ return String.fromCodePoint(parseInt(h, 16)); })
+        .replace(/&#(\d+);/g, function(_, d){ return String.fromCodePoint(parseInt(d, 10)); })
         .replace(/&amp;/g, '&');
+}
+
+// The visible text of an HTML page, or null if the body is not an HTML document. A TAP
+// service answers in VOTABLE/CSV/plain text, so a full web page means something in front
+// of it answered instead -- e.g. during a data-release deployment gea.esac.esa.int
+// serves a "temporarily unavailable" page with HTTP 200 for EVERY URL, /sync and /login
+// included. Without this the user got either a kilobyte of raw markup or, for a login, a
+// misleading "login succeeded but no session cookie was returned".
+function htmlPageText(body){
+    var t = String(body == null ? '' : body);
+    if (!/^\s*(?:<\?xml[^>]*>\s*)?(?:<!doctype html|<html)/i.test(t)){ return null; }
+    t = t.replace(/<(script|style|svg)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]*>/g, ' ');
+    return unescapeXml(t).replace(/\s+/g, ' ').trim();
+}
+function notTapMessage(status, pageText){
+    return 'The service answered with a web page instead of a TAP response (HTTP ' + status + ')'
+        + (pageText ? ': ' + pageText.slice(0, 500) : '');
 }
 
 // Parse the <FIELD> metadata from a VOTABLE document into column descriptors. Each FIELD
@@ -237,7 +260,7 @@ function encodeParams(params){
 // Tomcat page; extract a short human message from whichever it is.
 function dlError(status, body){
     var v = /value="ERROR">([\s\S]*?)<\/INFO>/.exec(body || '');
-    if (v){ return v[1].replace(/\s+/g, ' ').trim().slice(0, 500); }
+    if (v){ return unescapeXml(v[1]).replace(/\s+/g, ' ').trim().slice(0, 500); }
     // the data-server's HTML error page buries the real cause in a "Message:"
     // line; the <h1>/<title> is only the generic "SERVICE ERROR - 500"
     var msg = /Message:\s*([\s\S]{10,}?)\s*(?:Cannot process request|<\/p>|<br|<div|<p|$)/i.exec(body || '');
@@ -346,6 +369,24 @@ function httpGet(urlStr, cookie, onResp, onErr){
     req.end();
 }
 
+// GET that follows up to 3 redirects. UWS answers GET <job>/error with a 303 to
+// <job>/error/details (and may redirect <job>/results/result the same way); without
+// following it every async job error surfaced as just "TAP request failed (HTTP 303)".
+// The session cookie is replayed only to the same host.
+function httpGetFollow(urlStr, cookie, onResp, onErr, _hops){
+    var hops = _hops || 0;
+    httpGet(urlStr, cookie, function(status, headers, text, raw){
+        var loc = headers && headers['location'];
+        if (status >= 300 && status < 400 && loc && hops < 3){
+            var next = url.resolve(urlStr, loc);
+            var sameHost = url.parse(next).host === url.parse(urlStr).host;
+            httpGetFollow(next, sameHost ? cookie : null, onResp, onErr, hops + 1);
+            return;
+        }
+        onResp(status, headers, text, raw);
+    }, onErr);
+}
+
 // Capture ALL cookies from a Set-Cookie response, not just JSESSIONID. The Gaia archive
 // runs /tap-server and /data-server as separate Tomcat contexts: the per-context
 // JSESSIONID is Path=/tap-server (a browser would never send it to /data-server), while
@@ -391,6 +432,11 @@ function tapLogin(connstr, password, ok, fail, _attempt){
             }
             if (status === 401 || status === 403){
                 fail({ status: status, msg: 'Bad credentials' });
+                return;
+            }
+            var page = cookie ? null : htmlPageText(text);
+            if (page !== null){ // a web page, not the login service (e.g. maintenance): retrying won't help
+                fail({ status: status, msg: 'Login failed. ' + notTapMessage(status, page) });
                 return;
             }
             if (attempt < 3){
@@ -505,6 +551,147 @@ function tableset(connstr, password, ok, fail){
     }, function(e){ failTableset(key, e.msg || 'login failed'); });
 }
 
+// ---- "did you mean" hints for unknown tables ----------------------------------------------
+// The Gaia ADQL parser reports a misspelt or retired schema as `Unknown table "s.t"` and
+// then reports every column of the query as unresolved too, burying the one real cause in
+// a wall of text. Look the name up in the service's tableset (normally already cached by
+// the completion loader) and put a short hint in front of the error: a close name for a
+// typo (gaaidr4 -> gaiadr4), or the schemas that DO hold the table when the schema was
+// retired (user_dr4rc3 -> gaiadr4).
+var HINT_WAIT_MS = 12000; // never hold an error back longer than this waiting for a hint
+var HINT_MAX_LIST = 6;    // schemas named in a "exists in ..." hint
+
+// Optimal-string-alignment distance: Levenshtein plus an adjacent transposition counted as
+// a single edit, so a swapped pair of letters (gaaidr4 / gaiadr4) is one typo, not two.
+function editDistance(a, b){
+    var m = a.length, n = b.length, d = [], i, j;
+    for (i = 0; i <= m; i++){ d[i] = [i]; }
+    for (j = 0; j <= n; j++){ d[0][j] = j; }
+    for (i = 1; i <= m; i++){
+        for (j = 1; j <= n; j++){
+            d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+            if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]){
+                d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    return d[m][n];
+}
+
+// Candidates within typo distance of name (case-insensitive, as unquoted ADQL identifiers
+// are), closest first.
+function closeNames(name, candidates){
+    var want = name.toLowerCase();
+    var max = want.length <= 4 ? 1 : 2;
+    return candidates
+        .map(function(cand){ return { name: cand, d: editDistance(want, cand.toLowerCase()) }; })
+        .filter(function(x){ return x.d <= max; })
+        .sort(function(x, y){ return x.d - y.d || (x.name < y.name ? -1 : 1); })
+        .map(function(x){ return x.name; });
+}
+
+// A tableset table name without its schema prefix (Gaia lists "gaiadr4.gaia_source";
+// plain VOSI services may list just "gaia_source").
+function bareTable(schema, tableName){
+    var prefix = schema.name.toLowerCase() + '.';
+    return tableName.toLowerCase().indexOf(prefix) === 0 ? tableName.slice(prefix.length) : tableName;
+}
+
+// Hint lines for the `Unknown table "schema.table"` entries of a TAP error message.
+// anonymous: the session is not logged in, so schemas only visible after login are absent.
+function unknownTableHints(msg, schemas, anonymous){
+    var lc = function(s){ return s.toLowerCase(); };
+    var bySchema = {};
+    schemas.forEach(function(s){ bySchema[lc(s.name)] = s; });
+    var tablesOf = function(s){ return s.tables.map(function(t){ return bareTable(s, t); }); };
+    var holders = function(table){ // names of the schemas that have a table of this name
+        return schemas.filter(function(s){
+            return tablesOf(s).some(function(t){ return lc(t) === lc(table); });
+        }).map(function(s){ return s.name; });
+    };
+    var quoteList = function(names, near){ // closest to `near` first, capped
+        var sorted = names.slice().sort(function(x, y){ return editDistance(lc(near), lc(x)) - editDistance(lc(near), lc(y)) || (x < y ? -1 : 1); });
+        var shown = sorted.slice(0, HINT_MAX_LIST).map(function(n){ return '"' + n + '"'; }).join(', ');
+        return shown + (sorted.length > HINT_MAX_LIST ? ', ...' : '');
+    };
+
+    // Group the unknown names by schema, so a misspelt schema used for several tables
+    // yields one hint rather than one per table.
+    var missing = {}, order = [], re = /Unknown table "([^".]+)\.([^"]+)"/g, m;
+    while ((m = re.exec(msg)) !== null){
+        var key = lc(m[1]);
+        if (!missing[key]){ missing[key] = { schema: m[1], tables: [] }; order.push(key); }
+        if (missing[key].tables.map(lc).indexOf(lc(m[2])) < 0){ missing[key].tables.push(m[2]); }
+    }
+
+    var hints = [];
+    order.forEach(function(key){
+        var miss = missing[key];
+        var known = bySchema[key];
+        if (known){
+            // The schema exists, perhaps only in another letter case: ADQL says unquoted
+            // names are case-insensitive, but the Gaia archive rejects GAIADR4.gaia_source.
+            if (known.name !== miss.schema){
+                hints.push('no schema "' + miss.schema + '" -- did you mean "' + known.name + '"? (names are case-sensitive on this service)');
+            }
+            // point at the table that was probably meant
+            var tables = tablesOf(known);
+            miss.tables.forEach(function(t){
+                var same = tables.filter(function(x){ return lc(x) === lc(t); })[0];
+                if (same === t){ return; }                       // listed as written: not a naming problem
+                if (same){ hints.push('no table "' + t + '" in schema "' + known.name + '" -- did you mean "' + known.name + '.' + same + '"? (names are case-sensitive on this service)'); return; }
+                var close = closeNames(t, tables);
+                if (close.length){ hints.push('no table "' + t + '" in schema "' + known.name + '" -- did you mean "' + known.name + '.' + close[0] + '"?'); return; }
+                var elsewhere = holders(t);
+                hints.push('no table "' + t + '" in schema "' + known.name + '"' + (elsewhere.length ? '; it exists in ' + quoteList(elsewhere, known.name) : ''));
+            });
+            return;
+        }
+        // the schema itself is unknown. Prefer a close name that really holds the tables.
+        var having = null; // schemas holding EVERY table the query wanted from this schema
+        miss.tables.forEach(function(t){
+            var h = holders(t);
+            having = having === null ? h : having.filter(function(n){ return h.indexOf(n) >= 0; });
+        });
+        having = having || [];
+        var close = closeNames(miss.schema, schemas.map(function(s){ return s.name; }));
+        var pick = close.filter(function(n){ return having.indexOf(n) >= 0; })[0] || (having.length ? null : close[0]);
+        if (anonymous){
+            // Without a login the restricted schemas are simply absent (gaiapre:// shows
+            // gaiadr4 only after login), so "did you mean gaiadr3" would mislead: lead with
+            // the login, offer the close name second.
+            hints.push('no schema "' + miss.schema + '" is visible without logging in -- it may need a login'
+                + (pick ? '; or did you mean "' + pick + '"?' : ''));
+        } else if (pick){ hints.push('no schema "' + miss.schema + '" -- did you mean "' + pick + '"?'); }
+        else if (having.length){
+            hints.push('no schema "' + miss.schema + '" on this service; ' + miss.tables.join(', ')
+                + (miss.tables.length > 1 ? ' exist' : ' exists') + ' in ' + quoteList(having, miss.schema));
+        } else { hints.push('no schema "' + miss.schema + '" on this service'); }
+    });
+    return hints;
+}
+
+// Put unknown-table hints in front of a TAP error message. done(message) is called exactly
+// once: with the original message when there is nothing to add, when the tableset can't be
+// had, or when it doesn't arrive within HINT_WAIT_MS.
+function withTableHints(connstr, password, msg, done){
+    if (typeof msg !== 'string' || !/Unknown table "[^".]+\./.test(msg)){ done(msg); return; }
+    var c = parseConn(connstr);
+    var settled = false;
+    var timer = setTimeout(function(){ finish(msg); }, HINT_WAIT_MS);
+    function finish(text){
+        if (settled){ return; }
+        settled = true;
+        clearTimeout(timer);
+        done(text);
+    }
+    tableset(connstr, password, function(schemas){
+        var hints = [];
+        try { hints = unknownTableHints(msg, schemas || [], !c.user); } catch (e){ hints = []; }
+        finish(hints.length ? 'Hint: ' + hints.join('\nHint: ') + '\n\n' + msg : msg);
+    }, function(){ finish(msg); });
+}
+
 // Log in to the data-server (DataLink) context, which is separate from /tap-server and
 // issues its own Path=/data-server cookie. ok(cookie) / fail({status,msg}).
 function dataLogin(connstr, password, ok, fail, _attempt){
@@ -515,6 +702,7 @@ function dataLogin(connstr, password, ok, fail, _attempt){
             if (status >= 200 && status < 300){
                 var cookie = extractSessionCookie(headers);
                 if (cookie){ DataSessions[sessionKey(c)] = cookie; ok(cookie); }
+                else if (htmlPageText(text) !== null){ fail({ status: status, msg: 'Data-server login failed. ' + notTapMessage(status, htmlPageText(text)) }); }
                 else if (attempt < 3){ dataLogin(connstr, password, ok, fail, attempt + 1); } // intermittent: retry
                 else { fail({ status: status, msg: 'data-server login returned no session cookie' }); }
             } else {
@@ -624,7 +812,7 @@ function tapAsync(connstr, query, password, id, ok, fail, triedRelogin){
                 }
                 if (status < 200 || status >= 400){ done(fail, errorFromBody(status, text)); return; }
                 var loc = headers['location'];
-                if (!loc){ done(fail, 'async job created but no job URL was returned'); return; }
+                if (!loc){ done(fail, htmlPageText(text) !== null ? notTapMessage(status, htmlPageText(text)) : 'async job created but no job URL was returned'); return; }
                 var jobUrl = loc.indexOf('http') === 0 ? loc : (url.parse(c.base).protocol + '//' + url.parse(c.base).host + loc);
                 if (AsyncJobs[id]){ AsyncJobs[id].jobUrl = jobUrl; }
                 poll(jobUrl, cookie);
@@ -649,7 +837,7 @@ function tapAsync(connstr, query, password, id, ok, fail, triedRelogin){
     }
 
     function fetchResult(jobUrl, cookie){
-        httpGet(jobUrl + '/results/result', cookie,
+        httpGetFollow(jobUrl + '/results/result', cookie,
             function(status, headers, text){
                 var looksXml = /^\s*</.test(text);
                 if (status >= 200 && status < 300 && !looksXml){ done(ok, text); }
@@ -659,7 +847,7 @@ function tapAsync(connstr, query, password, id, ok, fail, triedRelogin){
     }
 
     function fetchError(jobUrl, cookie){
-        httpGet(jobUrl + '/error', cookie,
+        httpGetFollow(jobUrl + '/error', cookie,
             function(status, headers, text){ done(fail, errorFromBody(status, text) || 'async job failed'); },
             function(e){ done(fail, e); });
     }
@@ -778,7 +966,7 @@ function runAsyncJob(connstr, query, cookie, ok, fail){
         function(status, headers, text){
             if (status < 200 || status >= 400){ fail(errorFromBody(status, text)); return; }
             var loc = headers['location'];
-            if (!loc){ fail('async job created but no job URL was returned'); return; }
+            if (!loc){ fail(htmlPageText(text) !== null ? notTapMessage(status, htmlPageText(text)) : 'async job created but no job URL was returned'); return; }
             var jobUrl = loc.indexOf('http') === 0 ? loc : (url.parse(c.base).protocol + '//' + url.parse(c.base).host + loc);
             var jobid = jobUrl.split('/').pop();
             var poll = function(){
@@ -786,7 +974,7 @@ function runAsyncJob(connstr, query, cookie, ok, fail){
                 httpGet(jobUrl + '/phase', cookie, function(s, h, t){
                     var phase = parsePhase(t);
                     if (phase === 'COMPLETED'){ ok(jobid); return; }
-                    if (phase === 'ERROR'){ httpGet(jobUrl + '/error', cookie, function(es, eh, et){ fail(errorFromBody(es, et) || 'async job failed'); }, function(e){ fail(e); }); return; }
+                    if (phase === 'ERROR'){ httpGetFollow(jobUrl + '/error', cookie, function(es, eh, et){ fail(errorFromBody(es, et) || 'async job failed'); }, function(e){ fail(e); }); return; }
                     if (phase === 'ABORTED'){ fail('async job aborted'); return; }
                     setTimeout(poll, ASYNC_POLL_MS);
                 }, function(e){ fail(e); });
@@ -1034,11 +1222,14 @@ var Database = {
     },
 
     runQuery: function(id, connstr, password, query, callback, err_callback){
+        // Every path below reports ADQL errors through this, so a misspelt or retired
+        // schema/table gets a "did you mean" hint in front of the service's error.
+        var report = function(eid, msg){ withTableHints(connstr, password, msg, function(m){ err_callback(eid, m); }); };
         // `--- upload <table_name>` promotes the block's query result to a server-side
         // user_<name> table (run async, then create the table from the finished job).
         var up = /^\s*---\s+upload\s+([A-Za-z][A-Za-z0-9_]*)/i.exec(query);
         if (up){
-            this._runUpload(id, connstr, password, query, up[1], callback, err_callback);
+            this._runUpload(id, connstr, password, query, up[1], callback, report);
             return;
         }
 
@@ -1048,7 +1239,7 @@ var Database = {
         // to "Gaia DR3"; quote a multi-word release, e.g. `--- datalink epoch_rv "Gaia DR4"`.
         var dl = /^\s*---\s+datalink\s+(\S+)\s*("[^"]*"|\S+)?/i.exec(query);
         if (dl){
-            this._runDataLink(id, connstr, password, query, dl, callback, err_callback);
+            this._runDataLink(id, connstr, password, query, dl, callback, report);
             return;
         }
 
@@ -1068,7 +1259,7 @@ var Database = {
                 response.datasets.push(csvDataset(csvText));
                 callback(id, [response]);
             },
-            function(msg){ err_callback(id, msg); });
+            function(msg){ report(id, msg); });
     },
 
     _runDataLink: function(id, connstr, password, query, dlMatch, callback, err_callback){
